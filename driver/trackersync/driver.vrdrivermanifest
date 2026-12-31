@@ -1,0 +1,10 @@
+{
+  "alwaysActivate": true,
+  "name": "trackersync",
+  "directory": "",
+  "resourceOnly": false,
+  "hmd_presence": [
+    "*.*"
+  ],
+  "activateMultipleDrivers": true
+}

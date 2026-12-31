@@ -1,0 +1,30 @@
+# C++ build artifacts & export bundles
+build/
+dist/
+dist_v2/
+export/
+*.obj
+*.o
+*.a
+*.lib
+*.pdb
+*.exe
+*.ilk
+*.bmp
+driver/trackersync/bin/
+
+# Local captures, calibration backups, personal configs, and runtime logs
+LOCAL_HANDOFF.md
+backups/
+captures/
+logs/
+*.log
+*.bak
+local_config.yaml
+config/local.yaml
+config/local.json
+*.apk
+*.keystore
+*.jks
+.DS_Store
+Thumbs.db

@@ -1,0 +1,22 @@
+{
+  "source": "builtin",
+  "applications": [
+    {
+      "app_key": "trackersync.overlay",
+      "launch_type": "binary",
+      "binary_path_windows": "dist/TrackerSync.exe",
+      "arguments": "--overlay-only",
+      "is_dashboard_overlay": true,
+      "strings": {
+        "en_us": {
+          "name": "TrackerSync",
+          "description": "Automatic spatial alignment for Quest Pro and VIVE Ultimate Tracker"
+        },
+        "zh_cn": {
+          "name": "TrackerSync",
+          "description": "Quest Pro 与 VIVE Ultimate Tracker 自动空间对齐"
+        }
+      }
+    }
+  ]
+}
