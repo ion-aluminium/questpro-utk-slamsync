@@ -22,6 +22,7 @@
 #include "vision/slam_align.hpp"
 #include "vr/openvr_bridge.hpp"
 #include "vr/qp_lan_client.hpp"
+#include "vr/spacecal_ipc.hpp"
 
 namespace ts {
 
@@ -159,9 +160,13 @@ private:
     std::atomic<int64_t> last_asset_check_ms_{0};
     std::atomic<int64_t> last_vut_scan_ms_{0};
     int64_t last_vr_poll_ms_ = 0;
+    int64_t last_pipe_poll_ms_ = 0;
+    int64_t last_recenter_attempt_ms_ = 0;
     bool steamvr_ok_ = false;
     bool spacecal_ok_ = false;
+    bool spacecal_gui_running_ = false;
     std::vector<VrDeviceInfo> cached_devices_;
+    std::map<uint32_t, ShmemDevicePose> cached_shmem_;
 
     // Cached maps & 3D spatial visualization cache
     VutSlamMap cached_vut_map_;

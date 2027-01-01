@@ -180,9 +180,29 @@ int main(int argc, char** argv) {
         return ok ? 0 : 1;
     }
 
+    // Single-instance guard for interactive Desktop / Overlay runs so SteamVR's --overlay-only
+    // never collides with an already-running Desktop window over the same overlay key or driver pipe.
+    HANDLE h_single_mutex = nullptr;
+    if (!status_only && !headless_check && render_preview_dir.empty()) {
+        h_single_mutex = CreateMutexW(nullptr, TRUE, L"Local\\TrackerSyncSingleInstanceV1");
+        if (h_single_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+            if (!overlay_only) {
+                HWND existing = FindWindowW(L"TrackerSyncWnd", nullptr);
+                if (existing) {
+                    if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
+                    ShowWindow(existing, SW_SHOW);
+                    SetForegroundWindow(existing);
+                }
+            }
+            CloseHandle(h_single_mutex);
+            return 0;
+        }
+    }
+
     ts::SyncEngine engine(repo_root);
     if (status_only) {
         std::printf("%s", engine.format_cli_status().c_str());
+        if (h_single_mutex) CloseHandle(h_single_mutex);
         return 0;
     }
 
@@ -191,7 +211,9 @@ int main(int argc, char** argv) {
     opts.headless_check = headless_check;
     opts.render_preview_dir = render_preview_dir;
     opts.icon_path = repo_root + "/assets/icon.png";
-    return ts::run_dx11_host(engine, opts);
+    int rc = ts::run_dx11_host(engine, opts);
+    if (h_single_mutex) CloseHandle(h_single_mutex);
+    return rc;
 }
 
 #ifdef _WIN32

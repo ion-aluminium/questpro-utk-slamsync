@@ -483,20 +483,25 @@ private:
         HANDLE io_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!io_event) return;
 
+        // Keep ONE persistent named pipe handle open across clients so the pipe name never
+        // briefly vanishes between DisconnectNamedPipe and the next CreateNamedPipeA call.
+        HANDLE pipe = INVALID_HANDLE_VALUE;
         while (!stop_pipe_.load(std::memory_order_acquire)) {
-            HANDLE pipe = CreateNamedPipeA(
-                kDriverPipeName,
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-                PIPE_UNLIMITED_INSTANCES,
-                sizeof(DriverResponse) * 4,
-                sizeof(DriverRequest) * 4,
-                1000,
-                nullptr
-            );
             if (pipe == INVALID_HANDLE_VALUE) {
-                WaitForSingleObject(stop_event_, 100);
-                continue;
+                pipe = CreateNamedPipeA(
+                    kDriverPipeName,
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                    PIPE_UNLIMITED_INSTANCES,
+                    sizeof(DriverResponse) * 8,
+                    sizeof(DriverRequest) * 8,
+                    1000,
+                    nullptr
+                );
+                if (pipe == INVALID_HANDLE_VALUE) {
+                    WaitForSingleObject(stop_event_, 100);
+                    continue;
+                }
             }
 
             ResetEvent(io_event);
@@ -510,13 +515,16 @@ private:
                     DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
                     if (wr == WAIT_OBJECT_0) {
                         CancelIoEx(pipe, &ov);
-                        CloseHandle(pipe);
                         break;
                     }
                     DWORD dummy = 0;
                     connected = GetOverlappedResult(pipe, &ov, &dummy, FALSE);
                 } else if (err == ERROR_PIPE_CONNECTED) {
                     connected = TRUE;
+                } else {
+                    CloseHandle(pipe);
+                    pipe = INVALID_HANDLE_VALUE;
+                    continue;
                 }
             }
 
@@ -561,9 +569,11 @@ private:
                 FlushFileBuffers(pipe);
                 DisconnectNamedPipe(pipe);
             }
-            CloseHandle(pipe);
         }
 
+        if (pipe != INVALID_HANDLE_VALUE) {
+            CloseHandle(pipe);
+        }
         CloseHandle(io_event);
     }
 

@@ -23,38 +23,61 @@ namespace {
 
 std::atomic<int> g_active_backend{static_cast<int>(DriverBackend::None)};
 
-bool pipe_transact_named(const char* pipe_name, const void* req, DWORD req_sz, void* resp, DWORD resp_sz, std::string& err_out) {
-    HANDLE hPipe = CreateFileA(
-        pipe_name,
-        GENERIC_READ | GENERIC_WRITE,
-        0,
-        nullptr,
-        OPEN_EXISTING,
-        0,
-        nullptr
-    );
-    if (hPipe == INVALID_HANDLE_VALUE) {
-        err_out = std::string("Cannot open driver pipe ") + pipe_name + " (err=" + std::to_string(GetLastError()) + ")";
-        return false;
+HANDLE open_pipe_with_retry(const char* pipe_name, std::string& err_out, int max_attempts = 4) {
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        HANDLE hPipe = CreateFileA(
+            pipe_name,
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            0,
+            nullptr
+        );
+        if (hPipe != INVALID_HANDLE_VALUE) {
+            DWORD mode = PIPE_READMODE_MESSAGE;
+            SetNamedPipeHandleState(hPipe, &mode, nullptr, nullptr);
+            return hPipe;
+        }
+        DWORD err = GetLastError();
+        if (err == ERROR_PIPE_BUSY) {
+            WaitNamedPipeA(pipe_name, 250);
+            continue;
+        }
+        if (err == ERROR_FILE_NOT_FOUND && attempt == 0 && max_attempts > 1) {
+            // Brief retry only when pipe is momentarily cycling between clients
+            Sleep(12);
+            continue;
+        }
+        err_out = std::string("Cannot open driver pipe ") + pipe_name + " (err=" + std::to_string(err) + ")";
+        return INVALID_HANDLE_VALUE;
     }
-    DWORD mode = PIPE_READMODE_MESSAGE;
-    SetNamedPipeHandleState(hPipe, &mode, nullptr, nullptr);
+    err_out = std::string("Driver pipe busy/unavailable: ") + pipe_name;
+    return INVALID_HANDLE_VALUE;
+}
 
+bool pipe_transact_handle(HANDLE hPipe, const void* req, DWORD req_sz, void* resp, DWORD resp_sz, std::string& err_out) {
     DWORD written = 0;
     BOOL wok = WriteFile(hPipe, req, req_sz, &written, nullptr);
     if (!wok || written != req_sz) {
         err_out = "Pipe write failed (err=" + std::to_string(GetLastError()) + ")";
-        CloseHandle(hPipe);
         return false;
     }
     DWORD nread = 0;
     BOOL rok = ReadFile(hPipe, resp, resp_sz, &nread, nullptr);
-    CloseHandle(hPipe);
     if (!rok || nread != resp_sz) {
         err_out = "Pipe read failed (got=" + std::to_string(nread) + ", err=" + std::to_string(GetLastError()) + ")";
         return false;
     }
     return true;
+}
+
+bool pipe_transact_named(const char* pipe_name, const void* req, DWORD req_sz, void* resp, DWORD resp_sz, std::string& err_out) {
+    HANDLE hPipe = open_pipe_with_retry(pipe_name, err_out, 3);
+    if (hPipe == INVALID_HANDLE_VALUE) return false;
+    bool ok = pipe_transact_handle(hPipe, req, req_sz, resp, resp_sz, err_out);
+    CloseHandle(hPipe);
+    return ok;
 }
 
 bool pipe_transact(const void* req, DWORD req_sz, void* resp, DWORD resp_sz, std::string& err_out) {
@@ -424,6 +447,12 @@ bool spacecal_apply_transforms(
     }
 
     if (use_native) {
+        // Send ALL device transforms over ONE single pipe connection so there is zero inter-device reconnect race.
+        HANDLE hPipe = open_pipe_with_retry(drv::kDriverPipeName, err, 5);
+        if (hPipe == INVALID_HANDLE_VALUE) {
+            msg_out = "Native driver apply failed: " + err;
+            return false;
+        }
         auto wxyz = Quat::canonicalize(tf.q.x, tf.q.y, tf.q.z, tf.q.w).to_wxyz();
         for (uint32_t id : device_ids) {
             drv::DriverRequest req{};
@@ -439,15 +468,18 @@ bool spacecal_apply_transforms(
             req.set_transform.one_euro_min_cutoff = 6.0;
             req.set_transform.one_euro_beta = 0.6;
             drv::DriverResponse resp{};
-            if (!native_pipe_transact(req, resp, err)) {
+            if (!pipe_transact_handle(hPipe, &req, sizeof(req), &resp, sizeof(resp), err)) {
+                CloseHandle(hPipe);
                 msg_out = "Native driver apply failed for device " + std::to_string(id) + ": " + err;
                 return false;
             }
             if (resp.type != static_cast<uint32_t>(drv::ResponseType::Success)) {
+                CloseHandle(hPipe);
                 msg_out = "Native driver returned error for device " + std::to_string(id);
                 return false;
             }
         }
+        CloseHandle(hPipe);
     } else {
         for (uint32_t id : device_ids) {
             auto bytes = pack_set_device_transform_request(id, tf, enabled, 1.0, false);

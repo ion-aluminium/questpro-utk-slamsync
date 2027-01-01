@@ -5,6 +5,7 @@
 #endif
 #include <windows.h>
 #include <windowsx.h>
+#include <tlhelp32.h>
 #include <d3d11.h>
 #include <dwmapi.h>
 
@@ -107,6 +108,24 @@ void cleanup_d3d() {
     if (g_swap) { g_swap->Release(); g_swap = nullptr; }
     if (g_ctx) { g_ctx->Release(); g_ctx = nullptr; }
     if (g_device) { g_device->Release(); g_device = nullptr; }
+}
+
+bool is_vrserver_running() {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    bool found = false;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"vrserver.exe") == 0) {
+                found = true;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
 }
 
 LRESULT WINAPI wnd_proc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -544,12 +563,14 @@ int run_dx11_host(SyncEngine& engine, const HostOptions& opts) {
         }
         if (!running) break;
 
-        // Auto-connect / hot-reconnect if SteamVR launches after TrackerSync or restarts
+        // Auto-connect / hot-reconnect only when vrserver.exe is actually running
         if (!vr.is_initialized()) {
             ULONGLONG now_ms = GetTickCount64();
             if (now_ms >= next_vr_retry_ms) {
-                std::string rerr;
-                try_connect_vr(rerr, false);
+                if (is_vrserver_running()) {
+                    std::string rerr;
+                    try_connect_vr(rerr, false);
+                }
                 next_vr_retry_ms = now_ms + 2500;
             }
         }

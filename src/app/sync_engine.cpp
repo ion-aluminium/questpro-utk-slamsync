@@ -561,19 +561,85 @@ void SyncEngine::stop_background() {
 void SyncEngine::watcher_loop() {
     RigidTransform pending_T_now;
     bool has_pending_jump = false;
+    int64_t last_quest_poll_ms = 0;
 
     while (!stop_.load()) {
-        // Fast 350 ms cadence for rapid controller-recenter detection (<0.1% idle CPU)
-        for (int i = 0; i < 7 && !stop_.load(); ++i) {
+        // Responsive 150 ms background tick for live UI poses & rapid controller-recenter detection (<0.1% idle CPU)
+        for (int i = 0; i < 3 && !stop_.load(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         if (stop_.load()) break;
 
+        int64_t now = steady_ms();
+
+        // 1. Background asset check (every 5s internally; NEVER runs on UI thread)
+        refresh_asset_flags(false);
+
+        // 2. Background SteamVR device + shmem pose + driver pipe status poll (NEVER runs on UI thread)
+        OpenVRBridge* vr = nullptr;
+        bool do_pipe = false;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            vr = shared_vr_;
+            if (now - last_pipe_poll_ms_ >= 1800) {
+                do_pipe = true;
+                last_pipe_poll_ms_ = now;
+            }
+        }
+
+        std::vector<VrDeviceInfo> devs_live;
+        bool vr_ok = false;
+        std::string verr;
+        if (vr && vr->is_initialized()) {
+            vr_ok = vr->poll_devices(devs_live, verr);
+        }
+
+        std::map<uint32_t, ShmemDevicePose> shm_live;
+        if (vr_ok) {
+            std::string serr;
+            spacecal_read_shmem_poses(shm_live, serr);
+        }
+
+        bool pipe_ok = false;
+        bool gui_running = false;
+        if (do_pipe) {
+            uint32_t ver = 0;
+            std::string perr;
+            pipe_ok = spacecal_handshake(ver, perr);
+            gui_running = (active_driver_backend() != DriverBackend::NativeTrackerSync) && is_spacecal_gui_running();
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            steamvr_ok_ = vr_ok;
+            if (vr_ok) {
+                cached_devices_ = devs_live;
+                cached_shmem_ = std::move(shm_live);
+            } else {
+                cached_devices_.clear();
+                cached_shmem_.clear();
+            }
+            if (do_pipe) {
+                spacecal_ok_ = pipe_ok;
+                spacecal_gui_running_ = gui_running;
+            }
+        }
+
+        // 3. Quest Pro LAN headpose & controller-recenter watcher (every 350 ms)
+        if (now - last_quest_poll_ms < 350) continue;
+        last_quest_poll_ms = now;
+
         AppSettings s = settings();
         bool perm_ready = false;
+        bool drv_ok = false;
+        bool gui_blocking = false;
+        int64_t last_rec_ms = 0;
         {
             std::lock_guard<std::mutex> lock(mtx_);
             perm_ready = has_perm_calib_;
+            drv_ok = spacecal_ok_;
+            gui_blocking = spacecal_gui_running_;
+            last_rec_ms = last_recenter_attempt_ms_;
         }
         if (s.quest_host.empty()) continue;
         if (action_busy_.exchange(true, std::memory_order_acq_rel)) continue;
@@ -582,14 +648,8 @@ void SyncEngine::watcher_loop() {
             ~ActionGuard() { flag.store(false, std::memory_order_release); }
         } action_guard{action_busy_};
 
-        OpenVRBridge* vr = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(mtx_);
-            vr = shared_vr_;
-        }
-        std::vector<VrDeviceInfo> devs_pre, devs_post;
-        std::string verr_pre, verr_post;
-        bool pre_ok = (vr && vr->is_initialized() && vr->poll_devices(devs_pre, verr_pre));
+        std::vector<VrDeviceInfo> devs_pre = devs_live;
+        bool pre_ok = vr_ok;
         QuestHeadPose hp = qp_lan_headpose(s.quest_host, s.quest_tcp_port, 900);
         bool do_recenter = false;
         if (hp.valid) {
@@ -598,8 +658,10 @@ void SyncEngine::watcher_loop() {
                 quest_connected_ = true;
                 quest_transport_ = "LAN";
             }
-            bool gui_blocking = (active_driver_backend() != DriverBackend::NativeTrackerSync) && is_spacecal_gui_running();
-            if (s.auto_recenter && perm_ready && !gui_blocking &&
+            std::vector<VrDeviceInfo> devs_post;
+            std::string verr_post;
+            bool cooldown_ok = (now - last_rec_ms) >= 2500;
+            if (s.auto_recenter && perm_ready && drv_ok && !gui_blocking && cooldown_ok &&
                 vr && vr->is_initialized() && vr->poll_devices(devs_post, verr_post)) {
                 const VrDeviceInfo* hmd_post = find_hmd_device(devs_post);
                 const VrDeviceInfo* hmd_pre = pre_ok ? find_hmd_device(devs_pre) : nullptr;
@@ -658,6 +720,10 @@ void SyncEngine::watcher_loop() {
             }
         }
         if (do_recenter) {
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                last_recenter_attempt_ms_ = steady_ms();
+            }
             std::string msg;
             bool ok = recenter_sync_internal(msg);
             set_status(msg, !ok);
@@ -666,45 +732,13 @@ void SyncEngine::watcher_loop() {
 }
 
 UiSnapshot SyncEngine::get_snapshot() {
-    refresh_asset_flags(false);
-    int64_t now = steady_ms();
-
-    bool do_vr = false;
-    {
-        std::lock_guard<std::mutex> lock(mtx_);
-        if (now - last_vr_poll_ms_ >= 1800) {
-            do_vr = true;
-            last_vr_poll_ms_ = now;
-        }
-    }
-    if (do_vr) {
-        OpenVRBridge* vr = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(mtx_);
-            vr = shared_vr_;
-        }
-        std::vector<VrDeviceInfo> devs;
-        bool vr_ok = false;
-        std::string verr;
-        if (vr && vr->is_initialized()) {
-            vr_ok = vr->poll_devices(devs, verr);
-        }
-        uint32_t ver = 0;
-        std::string perr;
-        bool pipe_ok = spacecal_handshake(ver, perr);
-        std::lock_guard<std::mutex> lock(mtx_);
-        steamvr_ok_ = vr_ok;
-        spacecal_ok_ = pipe_ok;
-        if (vr_ok) cached_devices_ = std::move(devs);
-        else cached_devices_.clear();
-    }
-
+    // Pure in-memory non-blocking snapshot (<0.05 ms) so the DX11 UI thread can NEVER hang.
     UiSnapshot snap;
     std::lock_guard<std::mutex> lock(mtx_);
     snap.schema_version = 2;
     snap.steamvr_ok = steamvr_ok_;
     snap.spacecal_ok = spacecal_ok_;
-    snap.spacecal_gui_running = (active_driver_backend() != DriverBackend::NativeTrackerSync) && is_spacecal_gui_running();
+    snap.spacecal_gui_running = spacecal_gui_running_;
     snap.quest_connected = quest_connected_;
     snap.quest_calib_ready = quest_calib_ready_;
     snap.quest_map_ready = quest_map_ready_;
@@ -777,15 +811,18 @@ UiSnapshot SyncEngine::get_snapshot() {
 }
 
 SpatialMapPreview SyncEngine::get_spatial_preview() {
+    // Pure in-memory non-blocking copy using background-cached devices & shmem poses.
     SpatialMapPreview out;
     std::vector<VrDeviceInfo> devs;
+    std::map<uint32_t, ShmemDevicePose> shm;
     {
         std::lock_guard<std::mutex> lock(mtx_);
         out = spatial_preview_;
         devs = cached_devices_;
+        shm = cached_shmem_;
     }
 
-    // Attach live HMD pose (3D + yaw/pitch) and VUT tracker positions in Vraw (pre-SpaceCal shmem when available)
+    // Attach live HMD pose (3D + yaw/pitch) and VUT tracker positions in Vraw
     if (const VrDeviceInfo* hmd = find_hmd_device(devs); hmd && hmd->pose_valid) {
         out.has_hmd = true;
         out.hmd_pos_xz = Vec2f{static_cast<float>(hmd->raw_pose.t.x), static_cast<float>(hmd->raw_pose.t.z)};
@@ -799,9 +836,7 @@ SpatialMapPreview SyncEngine::get_spatial_preview() {
         out.hmd_pitch_rad = static_cast<float>(std::asin(std::clamp(fwd.y, -1.0, 1.0)));
     }
 
-    std::map<uint32_t, ShmemDevicePose> shm;
-    std::string serr;
-    bool shm_ok = spacecal_read_shmem_poses(shm, serr);
+    bool shm_ok = !shm.empty();
     out.trackers.clear();
     for (const auto& d : devs) {
         if (d.role_hint != "vut_tracker" || !d.connected) continue;
