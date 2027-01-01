@@ -166,6 +166,7 @@ class TrackerSyncDriverProvider final : public vr::IServerTrackedDeviceProvider 
 public:
     vr::EVRInitError Init(vr::IVRDriverContext* pDriverContext) override {
         VR_INIT_SERVER_DRIVER_CONTEXT(pDriverContext);
+        shutting_down_.store(false, std::memory_order_release);
         start_time_us_ = qpc_now_us();
 
         init_shared_memory();
@@ -175,8 +176,13 @@ public:
     }
 
     void Cleanup() override {
+        shutting_down_.store(true, std::memory_order_release);
         stop_pipe_server();
         remove_hooks();
+        // Wait for any in-flight pose callbacks to exit before unmapping shared memory
+        for (int i = 0; i < 200 && active_callbacks_.load(std::memory_order_acquire) > 0; ++i) {
+            Sleep(1);
+        }
         close_shared_memory();
         VR_CLEANUP_SERVER_DRIVER_CONTEXT();
     }
@@ -198,10 +204,26 @@ public:
         uint32_t pose_struct_size
     ) {
         if (!orig_fn) return;
+        if (shutting_down_.load(std::memory_order_acquire) ||
+            pose_struct_size < sizeof(vr::DriverPose_t)) {
+            orig_fn(host, device_id, pose_in, pose_struct_size);
+            return;
+        }
+        active_callbacks_.fetch_add(1u, std::memory_order_acq_rel);
+        struct CallbackGuard {
+            std::atomic<uint32_t>& cnt;
+            ~CallbackGuard() { cnt.fetch_sub(1u, std::memory_order_acq_rel); }
+        } cb_guard{active_callbacks_};
+
+        if (shutting_down_.load(std::memory_order_acquire)) {
+            orig_fn(host, device_id, pose_in, pose_struct_size);
+            return;
+        }
         hooked_pose_updates_.fetch_add(1u, std::memory_order_relaxed);
 
         // 1. Always publish pre-transform raw pose before modifying anything
-        if (device_id < kMaxTrackedDevices && shm_view_) {
+        RawPoseSharedMemory* shm = shm_view_.load(std::memory_order_acquire);
+        if (device_id < kMaxTrackedDevices && shm) {
             RawPoseSlot slot{};
             slot.timestamp_us = qpc_now_us();
             slot.open_vr_id = device_id;
@@ -219,7 +241,7 @@ public:
                 slot.velocity[i] = pose_in.vecVelocity[i];
                 slot.angular_velocity[i] = pose_in.vecAngularVelocity[i];
             }
-            seqlock_write_slot(shm_view_->slots[device_id], slot);
+            seqlock_write_slot(shm->slots[device_id], slot);
         }
 
         // 2. Apply active SE(3) transform + optional tracking-loss-safe One-Euro filter
@@ -328,21 +350,22 @@ private:
             static_cast<DWORD>(sizeof(RawPoseSharedMemory)), kDriverShmName
         );
         if (!shm_handle_) return;
-        shm_view_ = static_cast<RawPoseSharedMemory*>(
+        auto* view = static_cast<RawPoseSharedMemory*>(
             MapViewOfFile(shm_handle_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(RawPoseSharedMemory))
         );
-        if (shm_view_) {
-            *shm_view_ = RawPoseSharedMemory{};
-            shm_view_->magic = kDriverShmMagic;
-            shm_view_->version = kDriverProtocolVersion;
-            shm_view_->writer_pid = static_cast<uint64_t>(GetCurrentProcessId());
+        if (view) {
+            *view = RawPoseSharedMemory{};
+            view->magic = kDriverShmMagic;
+            view->version = kDriverProtocolVersion;
+            view->writer_pid = static_cast<uint64_t>(GetCurrentProcessId());
+            shm_view_.store(view, std::memory_order_release);
         }
     }
 
     void close_shared_memory() {
-        if (shm_view_) {
-            UnmapViewOfFile(shm_view_);
-            shm_view_ = nullptr;
+        RawPoseSharedMemory* view = shm_view_.exchange(nullptr, std::memory_order_acq_rel);
+        if (view) {
+            UnmapViewOfFile(view);
         }
         if (shm_handle_) {
             CloseHandle(shm_handle_);
@@ -355,14 +378,7 @@ private:
         mh_inited_ = true;
 
         if (ctx) {
-            void** vtbl = *reinterpret_cast<void***>(ctx);
-            if (vtbl && vtbl[0]) {
-                void* orig = nullptr;
-                if (MH_CreateHook(vtbl[0], reinterpret_cast<void*>(&detour_get_interface), &orig) == MH_OK &&
-                    MH_EnableHook(vtbl[0]) == MH_OK) {
-                    s_orig_get_iface_.store(reinterpret_cast<FnGetGenericInterface>(orig), std::memory_order_release);
-                }
-            }
+            // Hook IVRServerDriverHost::TrackedDevicePoseUpdated directly (avoid hooking shared GetGenericInterface).
             vr::EVRInitError e = vr::VRInitError_None;
             if (void* h6 = ctx->GetGenericInterface("IVRServerDriverHost_006", &e)) {
                 try_hook_host_interface(h6);
@@ -580,7 +596,9 @@ private:
     static void* detour_get_interface(void* ctx, const char* iface_version, vr::EVRInitError* err);
 
     HANDLE shm_handle_ = nullptr;
-    RawPoseSharedMemory* shm_view_ = nullptr;
+    std::atomic<RawPoseSharedMemory*> shm_view_{nullptr};
+    std::atomic<bool> shutting_down_{false};
+    std::atomic<uint32_t> active_callbacks_{0};
     bool mh_inited_ = false;
     std::mutex hook_mtx_;
     std::vector<PoseHookEntry> pose_hooks_;
@@ -606,6 +624,9 @@ std::atomic<FnPoseUpdated> TrackerSyncDriverProvider::s_pose_orig_[TrackerSyncDr
 TrackerSyncDriverProvider g_provider;
 
 template <size_t SlotIdx>
+#if defined(__GNUC__)
+__attribute__((force_align_arg_pointer))
+#endif
 void pose_detour_slot(void* host, uint32_t which_device, const vr::DriverPose_t& new_pose, uint32_t pose_struct_size) {
     g_provider.on_pose_updated(TrackerSyncDriverProvider::orig_pose_fn(SlotIdx), host, which_device, new_pose, pose_struct_size);
 }
