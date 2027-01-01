@@ -1889,6 +1889,32 @@ void render_trackersync_ui(
         ImGui::PopStyleVar();
         ImGui::PopStyleColor(2);
         ImGui::Spacing();
+    } else if (snap.steamvr_ok && !snap.spacecal_ok) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, pal.warn_banner_bg);
+        ImGui::PushStyleColor(ImGuiCol_Border, pal.warn_banner_border);
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 4.0f));
+        ImGui::BeginChild("##drv_warn", ImVec2(width - 32.0f, 34.0f), ImGuiChildFlags_Borders,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        const char* drv_msg = pick_lang(lang,
+            "No alignment driver active in SteamVR. Install built-in driver (or enable SpaceCalibrator) and restart SteamVR.",
+            "SteamVR 中未启用对齐驱动：请点击右侧注册内置驱动（或在 SteamVR 附加组件中启用 SpaceCalibrator）后重启 SteamVR。",
+            "SteamVR に整列ドライバが読み込まれていません。内蔵ドライバを登録（または SpaceCalibrator を有効化）し、SteamVR を再起動してください。",
+            "SteamVR에 정렬 드라이버가 비활성 상태입니다. 내장 드라이버를 등록(또는 SpaceCalibrator 활성화)한 뒤 SteamVR을 재시작하세요.");
+        const char* drv_btn = pick_lang(lang, "Install Driver", "注册内置驱动", "ドライバ登録", "드라이버 등록");
+        float btn_w = std::clamp(ImGui::CalcTextSize(drv_btn).x + 20.0f, 96.0f, 150.0f);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(pal.warn_banner_text, "%s", drv_msg);
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - btn_w);
+        ImGui::BeginDisabled(snap.busy);
+        if (draw_secondary_button(pal, "##install_drv_btn", drv_btn, ImVec2(btn_w, 24.0f), true)) {
+            core.install_native_driver_async();
+        }
+        ImGui::EndDisabled();
+        ImGui::EndChild();
+        ImGui::PopStyleVar(2);
+        ImGui::PopStyleColor(2);
+        ImGui::Spacing();
     } else if (snap.map_changed_warning) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, pal.warn_banner_bg);
         ImGui::PushStyleColor(ImGuiCol_Border, pal.warn_banner_border);

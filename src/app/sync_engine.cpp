@@ -696,6 +696,7 @@ UiSnapshot SyncEngine::get_snapshot() {
         steamvr_ok_ = vr_ok;
         spacecal_ok_ = pipe_ok;
         if (vr_ok) cached_devices_ = std::move(devs);
+        else cached_devices_.clear();
     }
 
     UiSnapshot snap;
@@ -2159,6 +2160,27 @@ void SyncEngine::rollback_async() {
                 "已撤销上次对齐。",
                 "前回の整列に戻しました。",
                 "이전 정렬 상태로 복원했습니다."), false);
+        } else {
+            set_status(msg, true);
+        }
+    });
+}
+
+void SyncEngine::install_native_driver_async() {
+    UiLang lang = resolve_ui_lang(settings().language);
+    launch_action(pick_lang(lang,
+        "Registering built-in SteamVR driver...",
+        "正在注册内置 SteamVR 驱动...",
+        "内蔵 SteamVR ドライバを登録中...",
+        "내장 SteamVR 드라이버 등록 중..."), [this, lang]() {
+        std::string msg;
+        bool ok = register_native_driver(repo_root_ + "/driver/trackersync", msg);
+        if (ok) {
+            set_status(pick_lang(lang,
+                "Built-in SteamVR driver registered. Restart SteamVR to activate.",
+                "内置 SteamVR 驱动已注册，请重启 SteamVR 使驱动生效。",
+                "内蔵 SteamVR ドライバを登録しました。SteamVR を再起動して有効にしてください。",
+                "내장 SteamVR 드라이버가 등록되었습니다. SteamVR을 재시작하여 활성화하세요."), false);
         } else {
             set_status(msg, true);
         }

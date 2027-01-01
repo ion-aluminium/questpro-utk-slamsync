@@ -259,6 +259,7 @@ public:
     virtual void recenter_sync_async() = 0;
     virtual void drift_check_async() = 0;
     virtual void rollback_async() = 0;
+    virtual void install_native_driver_async() = 0;
 };
 
 } // namespace ts

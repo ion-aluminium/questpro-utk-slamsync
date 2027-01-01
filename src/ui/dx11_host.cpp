@@ -364,27 +364,26 @@ int run_dx11_host(SyncEngine& engine, const HostOptions& opts) {
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_device, g_ctx);
 
-    // 3. Connect SteamVR Dashboard Overlay (graceful fallback to Desktop-only if SteamVR stopped)
+    // 3. Connect SteamVR Dashboard Overlay (graceful fallback to Desktop-only + live auto-reconnect)
     OpenVRBridge vr;
-    std::string vr_err;
-    bool vr_ok = vr.init(true, vr_err);
-    if (vr_ok) {
+    auto try_connect_vr = [&](std::string& err_out, bool fatal_overlay_err) -> bool {
+        if (!vr.init(true, err_out)) return false;
         std::string ov_err;
-        if (!vr.create_dashboard_overlay("trackersync.overlay", "TrackerSync", opts.icon_path, 2.2f, static_cast<float>(kOvW), static_cast<float>(kOvH), ov_err)) {
+        if (!vr.create_dashboard_overlay("trackersync.overlay", "TrackerSync", opts.icon_path, 2.2f,
+                                         static_cast<float>(kOvW), static_cast<float>(kOvH), ov_err)) {
             std::fprintf(stderr, "[WARN] Overlay creation failed: %s\n", ov_err.c_str());
-            if (opts.headless_check) {
-                ImGui_ImplDX11_Shutdown();
-                ImGui_ImplWin32_Shutdown();
-                ImGui::DestroyContext();
-                cleanup_d3d();
-                DestroyWindow(hwnd);
-                UnregisterClassW(wc.lpszClassName, wc.hInstance);
-                return 3;
+            if (fatal_overlay_err) {
+                vr.shutdown();
+                err_out = ov_err;
+                return false;
             }
-        } else {
-            engine.set_shared_vr(&vr);
         }
-    } else if (opts.headless_check) {
+        engine.set_shared_vr(&vr);
+        return true;
+    };
+
+    std::string vr_err;
+    if (!try_connect_vr(vr_err, opts.headless_check) && opts.headless_check) {
         std::fprintf(stderr, "Headless check failed: %s\n", vr_err.c_str());
         ImGui_ImplDX11_Shutdown();
         ImGui_ImplWin32_Shutdown();
@@ -535,6 +534,7 @@ int run_dx11_host(SyncEngine& engine, const HostOptions& opts) {
 
     engine.start_background();
     bool running = true;
+    ULONGLONG next_vr_retry_ms = vr.is_initialized() ? 0 : (GetTickCount64() + 2000);
     while (running) {
         MSG msg{};
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -544,6 +544,16 @@ int run_dx11_host(SyncEngine& engine, const HostOptions& opts) {
         }
         if (!running) break;
 
+        // Auto-connect / hot-reconnect if SteamVR launches after TrackerSync or restarts
+        if (!vr.is_initialized()) {
+            ULONGLONG now_ms = GetTickCount64();
+            if (now_ms >= next_vr_retry_ms) {
+                std::string rerr;
+                try_connect_vr(rerr, false);
+                next_vr_retry_ms = now_ms + 2500;
+            }
+        }
+
         bool ov_vis = vr.is_initialized() && vr.is_overlay_visible();
         bool win_vis = !opts.overlay_only && !IsIconic(hwnd);
 
@@ -551,13 +561,27 @@ int run_dx11_host(SyncEngine& engine, const HostOptions& opts) {
         if (vr.is_initialized()) {
             std::vector<OverlayMouseEvent> vevs;
             vr.poll_events(vevs, static_cast<float>(kOvH));
+            bool steamvr_quit = false;
             for (const auto& ev : vevs) {
-                if (ev.type == OverlayMouseEvent::Type::Quit) { running = false; break; }
+                if (ev.type == OverlayMouseEvent::Type::Quit) {
+                    if (opts.overlay_only) {
+                        running = false;
+                    } else {
+                        steamvr_quit = true;
+                    }
+                    break;
+                }
                 if (ov_vis) {
                     if (ev.type == OverlayMouseEvent::Type::Move) io.AddMousePosEvent(ev.x, ev.y);
                     else if (ev.type == OverlayMouseEvent::Type::Down) io.AddMouseButtonEvent(0, true);
                     else if (ev.type == OverlayMouseEvent::Type::Up) io.AddMouseButtonEvent(0, false);
                 }
+            }
+            if (steamvr_quit) {
+                engine.set_shared_vr(nullptr);
+                vr.shutdown();
+                ov_vis = false;
+                next_vr_retry_ms = GetTickCount64() + 3000;
             }
         }
         if (!running) break;

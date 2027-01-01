@@ -89,6 +89,7 @@ public:
     void recenter_sync_async() override;
     void drift_check_async() override;
     void rollback_async() override;
+    void install_native_driver_async() override;
 
     // Compatibility alias for direct one-step auto align
     void start_auto_calibrate_async(int num_frames) { start_spatial_align_async(num_frames, false); }
